@@ -1,0 +1,12 @@
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+dataset/
+**/dataset/
+dataset_old/
+**/dataset_old/
+uploads/
+**/uploads/
+*.env
+*.png

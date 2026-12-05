@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+gradio
+tensorflow-cpu==2.18.0
+pillow
+numpy
+python-multipart
+sqlalchemy
+pymysql
+passlib[bcrypt]
+bcrypt==4.0.1
+pyjwt
+pydantic[email]
