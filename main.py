@@ -49,7 +49,7 @@ model = tf.keras.Sequential([
     tf.keras.layers.Dense(128, activation="relu"),
     tf.keras.layers.Dense(8, activation="softmax")
 ])
-model.load_weights("chilli.weights.h5")
+model = tf.keras.models.load_model("best_chilli_model.keras")
 
 CLASS_NAMES = [
     "Chilli __Whitefly",
