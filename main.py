@@ -1,23 +1,16 @@
 import os
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
-os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
-os.environ["TF_NUM_INTEROP_THREADS"] = "1"
-
 import io
 import uuid
 import time
 from typing import List
 import numpy as np
-import tensorflow as tf
 from PIL import Image
 from pydantic import BaseModel, EmailStr
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from tensorflow.keras.applications.mobilenet_v2 import MobileNetV2, preprocess_input, decode_predictions
+from ai_edge_litert.interpreter import Interpreter
 
 import models
 import auth
@@ -37,7 +30,11 @@ app.add_middleware(
 
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
-model = tf.keras.models.load_model("best_chilli_model.keras")
+# --- MUAT MODEL UTAMA PENYAKIT DAUN CABAI (TFLite) ---
+chilli_interpreter = Interpreter(model_path="best_chilli_model.tflite")
+chilli_interpreter.allocate_tensors()
+chilli_input_details = chilli_interpreter.get_input_details()
+chilli_output_details = chilli_interpreter.get_output_details()
 
 CLASS_NAMES = [
     "Chilli __Whitefly",
@@ -49,6 +46,37 @@ CLASS_NAMES = [
     "Chilli__Veinal_Mottle_Virus",
     "Chilli___healthy"
 ]
+
+# --- MUAT MODEL PENYARING NON-TANAMAN / GATEKEEPER (TFLite) ---
+gate_interpreter = Interpreter(model_path="gatekeeper_mobilenetv2.tflite")
+gate_interpreter.allocate_tensors()
+gate_input_details = gate_interpreter.get_input_details()
+gate_output_details = gate_interpreter.get_output_details()
+
+# Indeks kelas ImageNet (0-999) untuk objek yang jelas bukan tanaman
+# (manusia/pakaian, hewan peliharaan/liar, kendaraan, elektronik, furnitur, peralatan rumah)
+NON_PLANT_RANGES = [
+    range(0, 398),    # ikan, burung, amfibi, reptil, serangga, mamalia
+    range(400, 900),  # kendaraan, alat musik, elektronik, furnitur, pakaian, peralatan
+]
+
+def is_valid_plant_image(pil_image: Image.Image) -> tuple[bool, str]:
+    img_gate = pil_image.resize((224, 224))
+    # Preprocessing standar MobileNetV2 ImageNet: [-1, 1]
+    arr_gate = (np.array(img_gate, dtype=np.float32) / 127.5) - 1.0
+    arr_gate = np.expand_dims(arr_gate, axis=0)
+
+    gate_interpreter.set_tensor(gate_input_details[0]["index"], arr_gate)
+    gate_interpreter.invoke()
+    preds_gate = gate_interpreter.get_tensor(gate_output_details[0]["index"])[0]
+
+    top_indices = np.argsort(preds_gate)[::-1][:3]
+    for idx in top_indices:
+        prob = float(preds_gate[idx])
+        if prob > 0.30 and any(int(idx) in r for r in NON_PLANT_RANGES):
+            return False, f"Objek terdeteksi bukan tanaman (skor non-tanaman: {round(prob * 100, 1)}%)."
+
+    return True, "OK"
 
 # Schema Request Body untuk Register & Login
 class UserRegister(BaseModel):
@@ -62,31 +90,6 @@ class UserLogin(BaseModel):
 
 class DeleteHistoriesRequest(BaseModel):
     history_ids: List[int]
-
-# Muat model penyaring umum (ImageNet) saat server menyala
-gatekeeper_model = MobileNetV2(weights="imagenet")
-
-# Kata kunci kelas ImageNet yang jelas bukan tanaman
-NON_PLANT_KEYWORDS = {
-    "person", "man", "woman", "boy", "girl", "suit", "shirt", "jersey", "jean", "wig", "mask",
-    "dog", "cat", "bird", "fish", "horse", "cow", "sheep", "monkey", "spider", "beetle",
-    "car", "truck", "bus", "bicycle", "motorcycle", "laptop", "cellular_telephone", "monitor",
-    "keyboard", "mouse", "chair", "table", "sofa", "bed", "cup", "bottle", "plate", "book",
-    "shoe", "bag", "watch", "wall", "floor"
-}
-
-def is_valid_plant_image(pil_image: Image.Image) -> tuple[bool, str]:
-    img_gate = pil_image.resize((224, 224))
-    arr_gate = preprocess_input(np.expand_dims(np.array(img_gate, dtype=np.float32), axis=0))
-    preds_gate = gatekeeper_model.predict(arr_gate, verbose=0)
-    top_preds = decode_predictions(preds_gate, top=3)[0]
-
-    for _, label, prob in top_preds:
-        label_lower = label.lower()
-        if prob > 0.25 and any(kw in label_lower for kw in NON_PLANT_KEYWORDS):
-            return False, f"Objek terdeteksi bukan tanaman (teridentifikasi sebagai: {label.replace('_', ' ')})."
-
-    return True, "OK"
 
 # --- HEALTH CHECK ENDPOINT ---
 @app.get("/")
@@ -152,14 +155,17 @@ async def predict(
                 detail=f"Gambar ditolak: {reason} Harap foto daun tanaman cabai secara jelas."
             )
 
-        # 2. Prediksi menggunakan model penyakit daun cabai
+        # 2. Prediksi menggunakan model penyakit daun cabai (skala 0..1 sesuai training)
         image = raw_image.resize((224, 224))
         img_array = np.expand_dims(np.array(image, dtype=np.float32) / 255.0, axis=0)
 
-        predictions = model.predict(img_array)
-        predicted_idx = int(np.argmax(predictions[0]))
+        chilli_interpreter.set_tensor(chilli_input_details[0]["index"], img_array)
+        chilli_interpreter.invoke()
+        predictions = chilli_interpreter.get_tensor(chilli_output_details[0]["index"])[0]
+
+        predicted_idx = int(np.argmax(predictions))
         predicted_class = CLASS_NAMES[predicted_idx]
-        confidence = round(float(predictions[0][predicted_idx]) * 100, 2)
+        confidence = round(float(predictions[predicted_idx]) * 100, 2)
 
         # 3. Tolak jika tingkat keyakinan model terlalu rendah (< 75%)
         if confidence < 75.0:
